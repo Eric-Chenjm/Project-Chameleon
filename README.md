@@ -1,8 +1,8 @@
 # Project Chameleon v3.0 (变色龙计划)
 
-**面向 Google Antigravity 2.x–2.34.0+ 的跨版本免疫、双模高性能深度汉化架构。**
+**面向 Google Antigravity 2.x–2.43.1+ 的跨版本免疫、双模高性能深度汉化架构。**
 
-[![Antigravity Compatibility](https://img.shields.io/badge/Antigravity-v2.34.0%2B-blue.svg)](https://github.com/Eric-Chenjm/Project-Chameleon)
+[![Antigravity Compatibility](https://img.shields.io/badge/Antigravity-v2.43.1%2B-blue.svg)](https://github.com/Eric-Chenjm/Project-Chameleon)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blueviolet.svg)](#)
 [![Architecture](https://img.shields.io/badge/Engine-Chameleon%20v3%20Modular-success.svg)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -16,16 +16,16 @@
 | 模式 | 适用场景 | 核心原理 | 对 `app.asar` 与官方新版本的影响 |
 | :--- | :--- | :--- | :--- |
 | **模式 A：零改包 CDP 动态汉化**（推荐） | 追求跨版本升级免疫、不想改动安装目录 | 通过 `--remote-debugging-port=58321` 与 WebSocket 实时向页面及 `plugin://swarm` 注入 270KB 运行时引擎 | **100% 不碰 `app.asar`**！保留官方完整数字签名，官方更新至未来小版本依然立刻汉化 |
-| **模式 B：ASAR 增量无损补丁** | 习惯直接点桌面原图标启动、希望同步汉化顶部菜单与系统托盘 | 仅在 `dist/preload.js`、`dist/menu.js`、`dist/tray.js`、`dist/main.js`（`plugin://` 子帧）执行标志位截断增量注入 | **保留原生 `dist/customScheme.js` 零改动**（保住 `agy-browser-stream` 等新协议），`--unpack` 隔离体积保持官方原版轻量，支持一键还原 |
+| **模式 B：ASAR 增量无损补丁** | 习惯直接点桌面原图标启动、希望同步汉化顶部菜单与系统托盘 | 仅在 `dist/preload.js`、`wizardPreload.js`、`sshPromptPreload.js`、`dist/menu.js`（兼容 `setApplicationMenu` 与 `check-for-updates`）、`dist/tray.js`、`dist/main.js`（`plugin://` 子帧）执行标志位截断增量注入 | **保留原生 `dist/customScheme.js` 零改动**（保住 `agy-browser-stream`、`MCP_APP_VIEW_SCHEME` 等全部协议），精确隔离 `icon.ico` 与 `chrome-devtools-mcp` 保持 `378/378` unpacked 完全一致，支持一键还原 |
 
 ---
 
 ## 二、核心工程特性
 
-1. **模块化词典资产 (`src/dict/`)**：将 `3,365+` 条纯净、零代码混淆词条拆分为 `common`、`settings`、`chat-agent`、`editor-terminal`、`marketplace`、`plugins-swarm` 6 大领域 JSON，配合 `tools/dict_cli.py` 一键体检（`lint` / `stats` / `find` / `add`）。
+1. **模块化词典资产 (`src/dict/`)**：将 `3,432+` 条纯净、零代码混淆词条拆分为 `common`、`settings`、`chat-agent`、`editor-terminal`、`marketplace`、`plugins-swarm` 6 大领域 JSON，配合 `tools/dict_cli.py` 一键体检（`lint` / `stats` / `find` / `add`）。
 2. **微秒级高性能 DOM 引擎 (`src/runtime/`)**：
    - 预编译 `O(1)` 大小写不敏感 `Map` 索引 + ASCII 极速短路 + 有界 LRU 字符串缓存；
-   - `queueMicrotask` 微任务并发合并 + DOM 树祖先包含剪枝，消除嵌套递归卡顿；
+   - `queueMicrotask` 微任务并发合并 + DOM 树祖先包含剪枝 + 单轮扫描 `skipCache` 记忆化，消除设置页与长对话重复爬树卡顿；
    - **叶子 `TextNode` 物理隔离**：绝不修改容器 `.textContent` 或 `INPUT.value` / `TEXTAREA.value`，免疫 React Fiber `removeChild` 崩溃，免疫 Monaco 编辑器、xterm 终端、代码与对话正文。
 3. **右下角悬浮「中/英」实时切换球**：
    - `WeakMap` 双轨记忆所有节点原文与属性；

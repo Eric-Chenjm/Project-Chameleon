@@ -187,10 +187,11 @@
     }
   }
 
-  function processSubtree(root) {
+  function processSubtree(root, skipCache = null) {
     if (!root || currentLang !== 'zh') return;
+    const cache = skipCache || new WeakMap();
     if (root.nodeType === 3) {
-      if (translatedNodes.has(root) || shouldSkipNode(root)) return;
+      if (translatedNodes.has(root) || shouldSkipNode(root, cache)) return;
       const val = root.nodeValue;
       if (!val || !/[a-zA-Z]/.test(val)) {
         if (val && val.trim()) translatedNodes.add(root);
@@ -218,12 +219,18 @@
       while ((node = walker.nextNode())) {
         if (node.nodeType === 1) {
           if (node.id === 'chameleon-toggle-root') continue;
+          if (shouldSkipNode(node, cache)) {
+            if (node.tagName === 'INPUT' || node.tagName === 'TEXTAREA') {
+              translateAttributes(node, ctx);
+            }
+            continue;
+          }
           translateAttributes(node, ctx);
           if (node.shadowRoot) {
-            processSubtree(node.shadowRoot);
+            processSubtree(node.shadowRoot, cache);
           }
         } else if (node.nodeType === 3) {
-          if (translatedNodes.has(node) || shouldSkipNode(node)) continue;
+          if (translatedNodes.has(node) || shouldSkipNode(node, cache)) continue;
           const val = node.nodeValue;
           if (!val || !/[a-zA-Z]/.test(val)) {
             if (val && val.trim()) translatedNodes.add(node);
@@ -273,8 +280,9 @@
       if (!hasAncestor) roots.push(n);
     }
 
+    const passCache = new WeakMap();
     for (let i = 0; i < roots.length; i++) {
-      processSubtree(roots[i]);
+      processSubtree(roots[i], passCache);
     }
   }
 

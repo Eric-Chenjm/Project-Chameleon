@@ -20,6 +20,7 @@ from src.patcher.asar_patcher import (
     build_subframe_wrapper,
     build_tray_wrapper,
     inject_marker_block,
+    patch_menu_lookup_compat,
     strip_marker_block,
 )
 
@@ -53,7 +54,7 @@ class ChameleonV3PatcherTest(unittest.TestCase):
             wrappers = {
                 "preload.js": build_preload_wrapper("(() => { return 1; })();"),
                 "menu.js": build_menu_wrapper({"File": "文件", "Check for Updates": "检查更新"}),
-                "tray.js": build_tray_wrapper(),
+                "tray.js": build_tray_wrapper({"Review in Hub": "在 Hub 中审查"}),
                 "main.js": build_subframe_wrapper(),
             }
             for name, code in wrappers.items():
@@ -62,6 +63,26 @@ class ChameleonV3PatcherTest(unittest.TestCase):
                     f.write(code)
                 res = subprocess.run(["node", "--check", path], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, f"{name} 语法校验失败: {res.stderr}")
+
+    def test_menu_lookup_compat_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as td:
+            mp = os.path.join(td, "menu.js")
+            src = (
+                "const a = appMenu.items.find((item) => item.label === 'Edit');\n"
+                "const b = appMenu.items.find((item) => item.label === 'View');\n"
+                "const c = appMenu.items.find((item) => item.label === submenuLabel);\n"
+            )
+            with open(mp, "w", encoding="utf-8") as f:
+                f.write(src)
+            self.assertTrue(patch_menu_lookup_compat(mp))
+            with open(mp, "r", encoding="utf-8") as f:
+                once = f.read()
+            self.assertIn("__chmOrigLabel === 'Edit'", once)
+            self.assertIn("__chmOrigLabel === 'View'", once)
+            self.assertIn("__chmOrigLabel === submenuLabel", once)
+            self.assertFalse(patch_menu_lookup_compat(mp))
+            with open(mp, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), once)
 
     def test_no_taskkill_call_in_v3_modules_and_batches(self):
         """遵守零强杀进程铁律：v3 核心脚本代码逻辑与批处理命令严禁包含 taskkill 调用。"""

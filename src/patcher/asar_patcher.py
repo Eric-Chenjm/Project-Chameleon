@@ -128,15 +128,14 @@ def build_preload_wrapper(overlay_js):
 
 
 def build_menu_wrapper(native_map):
-    """零脆弱接管 Electron Menu.buildFromTemplate，不破坏官方任何新增菜单逻辑。"""
+    """零脆弱接管 Electron Menu.buildFromTemplate 与 Menu.setApplicationMenu，适配 2.43.1 setupApplicationMenu 动态插项。"""
     map_json = json.dumps(native_map, ensure_ascii=False)
     return f"""(function() {{
   if (globalThis.__chameleonMenuPatched) return;
   globalThis.__chameleonMenuPatched = true;
   try {{
     const electron = require('electron');
-    if (!electron || !electron.Menu || typeof electron.Menu.buildFromTemplate !== 'function') return;
-    const origBuild = electron.Menu.buildFromTemplate.bind(electron.Menu);
+    if (!electron || !electron.Menu) return;
     const dict = {map_json};
     const lowerDict = new Map();
     for (const [k, v] of Object.entries(dict)) lowerDict.set(k.toLowerCase(), v);
@@ -146,25 +145,85 @@ def build_menu_wrapper(native_map):
       const noAmp = lbl.replace(/&/g, '');
       const hit = dict[noAmp] || lowerDict.get(noAmp.toLowerCase());
       if (hit) return hit;
-      // 保留快捷键或动态前缀匹配，如 SSH / Check for Updates
       if (/^Check for Updates/i.test(noAmp)) return '检查更新...';
+      if (/^No agents? running$/i.test(noAmp)) return '暂无智能体运行';
+      const mAgent = noAmp.match(/^(\\d+)\\s+agents?\\s+running$/i);
+      if (mAgent) return `${{mAgent[1]}} 个智能体正在运行`;
       return lbl;
     }};
-    const trItems = (items) => {{
+    const trTemplate = (items) => {{
       if (!Array.isArray(items)) return items;
       return items.map((item) => {{
         if (!item || typeof item !== 'object') return item;
         const copy = Object.assign({{}}, item);
-        if (typeof copy.label === 'string') copy.label = trLabel(copy.label);
-        if (Array.isArray(copy.submenu)) copy.submenu = trItems(copy.submenu);
+        if (copy.id !== 'check-for-updates' && typeof copy.label === 'string') {{
+          copy.label = trLabel(copy.label);
+        }}
+        if (Array.isArray(copy.submenu)) copy.submenu = trTemplate(copy.submenu);
         return copy;
       }});
     }};
-    electron.Menu.buildFromTemplate = function(template) {{
-      return origBuild(trItems(template));
+    const trLiveMenu = (menu) => {{
+      if (!menu || !Array.isArray(menu.items)) return;
+      for (const item of menu.items) {{
+        if (!item || typeof item !== 'object') continue;
+        // 保留 check-for-updates 原标签，避免破坏 updater.js updateActions[menuItem.label] 映射
+        if (item.id !== 'check-for-updates' && typeof item.label === 'string' && item.label) {{
+          if (!item.__chmOrigLabel) item.__chmOrigLabel = item.label;
+          const next = trLabel(item.__chmOrigLabel);
+          if (next !== item.label) {{
+            try {{ item.label = next; }} catch (_) {{}}
+          }}
+        }}
+        if (item.submenu) trLiveMenu(item.submenu);
+      }}
     }};
+    if (typeof electron.Menu.buildFromTemplate === 'function') {{
+      const origBuild = electron.Menu.buildFromTemplate.bind(electron.Menu);
+      electron.Menu.buildFromTemplate = function(template) {{
+        return origBuild(trTemplate(template));
+      }};
+    }}
+    if (typeof electron.Menu.setApplicationMenu === 'function') {{
+      const origSetApp = electron.Menu.setApplicationMenu.bind(electron.Menu);
+      electron.Menu.setApplicationMenu = function(menu) {{
+        try {{ trLiveMenu(menu); }} catch (_) {{}}
+        return origSetApp(menu);
+      }};
+    }}
   }} catch (_e) {{}}
 }})();"""
+
+
+def patch_menu_lookup_compat(menu_path):
+    """兼容 2.43.1 menu.js 异步插入菜单项时按原英文标签查找子菜单，避免汉化后二次插入失效。"""
+    if not os.path.exists(menu_path):
+        return False
+    with open(menu_path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    replacements = [
+        (
+            "item.label === 'Edit'",
+            "(item.label === 'Edit' || item.__chmOrigLabel === 'Edit')",
+        ),
+        (
+            "item.label === 'View'",
+            "(item.label === 'View' || item.__chmOrigLabel === 'View')",
+        ),
+        (
+            "item.label === submenuLabel",
+            "(item.label === submenuLabel || item.__chmOrigLabel === submenuLabel)",
+        ),
+    ]
+    changed = False
+    for old, new in replacements:
+        if old in text and new not in text:
+            text = text.replace(old, new)
+            changed = True
+    if changed:
+        with open(menu_path, "w", encoding="utf-8") as f:
+            f.write(text)
+    return changed
 
 
 def build_subframe_wrapper():
@@ -204,34 +263,59 @@ def build_subframe_wrapper():
 })();"""
 
 
-def build_tray_wrapper():
-    """拦截托盘动态计数标签与上下文菜单更新。"""
-    return """(function() {
+def build_tray_wrapper(native_map=None):
+    """拦截托盘动态计数标签、computer-use 托盘段及上下文菜单更新（适配 2.43.1）。"""
+    map_json = json.dumps(native_map or {}, ensure_ascii=False)
+    return f"""(function() {{
   if (globalThis.__chameleonTrayPatched) return;
   globalThis.__chameleonTrayPatched = true;
-  try {
+  try {{
     const electron = require('electron');
     if (!electron || !electron.Tray || !electron.Tray.prototype) return;
+    const dict = {map_json};
+    const lowerDict = new Map();
+    for (const [k, v] of Object.entries(dict)) lowerDict.set(k.toLowerCase(), v);
+    const trTrayLabel = (lbl) => {{
+      if (typeof lbl !== 'string' || !lbl) return lbl;
+      if (/^No agents? running$/i.test(lbl)) return '暂无智能体运行';
+      const mAgent = lbl.match(/^(\\d+)\\s+agents?\\s+running$/i);
+      if (mAgent) return `${{mAgent[1]}} 个智能体正在运行`;
+      const mStop = lbl.match(/^Stop (\\d+) desktop agents?$/i);
+      if (mStop) return `停止 ${{mStop[1]}} 个桌面智能体`;
+      return dict[lbl] || lowerDict.get(lbl.toLowerCase()) || lbl;
+    }};
+    const trTrayMenu = (menu) => {{
+      if (!menu || !Array.isArray(menu.items)) return;
+      for (const item of menu.items) {{
+        if (!item || typeof item.label !== 'string') continue;
+        const next = trTrayLabel(item.label);
+        if (next !== item.label) {{
+          try {{ item.label = next; }} catch (_) {{}}
+        }}
+        if (item.submenu) trTrayMenu(item.submenu);
+      }}
+    }};
     const origSetCtx = electron.Tray.prototype.setContextMenu;
-    if (typeof origSetCtx === 'function') {
-      electron.Tray.prototype.setContextMenu = function(menu) {
-        try {
-          if (menu && Array.isArray(menu.items)) {
-            for (const item of menu.items) {
-              if (!item || typeof item.label !== 'string') continue;
-              if (item.label === 'No agents running') item.label = '暂无智能体运行';
-              else {
-                const m = item.label.match(/^(\\d+)\\s+agents?\\s+running$/i);
-                if (m) item.label = `${m[1]} 个智能体正在运行`;
-              }
-            }
-          }
-        } catch (_) {}
+    if (typeof origSetCtx === 'function') {{
+      electron.Tray.prototype.setContextMenu = function(menu) {{
+        try {{ trTrayMenu(menu); }} catch (_) {{}}
         return origSetCtx.call(this, menu);
-      };
-    }
-  } catch (_e) {}
-})();"""
+      }};
+    }}
+    const origSetTip = electron.Tray.prototype.setToolTip;
+    if (typeof origSetTip === 'function') {{
+      electron.Tray.prototype.setToolTip = function(tip) {{
+        try {{
+          if (typeof tip === 'string') {{
+            tip = tip.replace(/No agents? running/gi, '暂无智能体运行')
+                     .replace(/(\\d+)\\s+agents?\\s+running/gi, '$1 个智能体正在运行');
+          }}
+        }} catch (_) {{}}
+        return origSetTip.call(this, tip);
+      }};
+    }}
+  }} catch (_e) {{}}
+}})();"""
 
 
 def inspect_asar_status(resources_dir=None, npx_cmd=None):
@@ -342,28 +426,35 @@ def apply_incremental_patch(overlay_js, native_map, resources_dir=None, dry_run=
             if temp_unpacked_link and os.path.exists(temp_unpacked_link):
                 shutil.rmtree(temp_unpacked_link, ignore_errors=True)
 
-        log("2/4 正在增量注入 Web UI 引擎 (dist/preload.js & wizardPreload.js)，绝不改动 customScheme.js ...")
+        log("2/4 正在增量注入 Web UI 引擎 (dist/preload.js, wizardPreload.js & sshPromptPreload.js)，绝不改动 customScheme.js ...")
         preload_payload = build_preload_wrapper(overlay_js)
         inject_marker_block(os.path.join(extract_dir, "dist", "preload.js"), PRELOAD_MARKER_START, PRELOAD_MARKER_END, preload_payload)
-        wizard_preload = os.path.join(extract_dir, "dist", "ideInstall", "wizardPreload.js")
-        if os.path.exists(wizard_preload):
-            inject_marker_block(wizard_preload, PRELOAD_MARKER_START, PRELOAD_MARKER_END, preload_payload)
+        for extra_preload in (
+            os.path.join(extract_dir, "dist", "ideInstall", "wizardPreload.js"),
+            os.path.join(extract_dir, "dist", "remote", "sshPromptPreload.js"),
+        ):
+            if os.path.exists(extra_preload):
+                inject_marker_block(extra_preload, PRELOAD_MARKER_START, PRELOAD_MARKER_END, preload_payload)
 
         log("3/4 正在增量注入原生菜单、托盘与跨域子帧拦截 (dist/menu.js, tray.js & main.js) ...")
         with open(os.path.join(extract_dir, "dist", "chameleon-overlay.js"), "w", encoding="utf-8") as ov_f:
             ov_f.write(overlay_js)
-        inject_marker_block(os.path.join(extract_dir, "dist", "menu.js"), MENU_MARKER_START, MENU_MARKER_END, build_menu_wrapper(native_map))
-        inject_marker_block(os.path.join(extract_dir, "dist", "tray.js"), TRAY_MARKER_START, TRAY_MARKER_END, build_tray_wrapper())
+        menu_path = os.path.join(extract_dir, "dist", "menu.js")
+        patch_menu_lookup_compat(menu_path)
+        inject_marker_block(menu_path, MENU_MARKER_START, MENU_MARKER_END, build_menu_wrapper(native_map))
+        inject_marker_block(os.path.join(extract_dir, "dist", "tray.js"), TRAY_MARKER_START, TRAY_MARKER_END, build_tray_wrapper(native_map))
         inject_marker_block(os.path.join(extract_dir, "dist", "main.js"), SUBFRAME_MARKER_START, SUBFRAME_MARKER_END, build_subframe_wrapper())
 
-        log("4/4 正在轻量级封包 app.asar (自动隔离 chrome-devtools-mcp) ...")
+        log("4/4 正在轻量级封包 app.asar (精确隔离 icon.ico 与 chrome-devtools-mcp) ...")
         tmp_asar = asar_path + ".v3tmp"
         if os.path.exists(tmp_asar):
             os.remove(tmp_asar)
         if os.path.exists(tmp_asar + ".unpacked"):
             shutil.rmtree(tmp_asar + ".unpacked", ignore_errors=True)
 
-        _run([npx_cmd, "asar", "pack", extract_dir, tmp_asar, "--unpack", "**/node_modules/chrome-devtools-mcp/**"])
+        # 同时保留官方 2.43.1 app.asar.unpacked 中的 icon.ico 与 node_modules/chrome-devtools-mcp
+        unpack_pattern = "{icon.ico,**/node_modules/chrome-devtools-mcp/**}"
+        _run([npx_cmd, "asar", "pack", extract_dir, tmp_asar, "--unpack", unpack_pattern])
 
         # 原子替换主包及 unpacked 目录
         os.replace(tmp_asar, asar_path)

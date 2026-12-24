@@ -85,6 +85,20 @@ test('v3.0 专业选项保留英文开关与文件/协议短路免疫', () => {
   assert.equal(rules.translateSingleText('plugin://swarm--swarm_board-1234/', ctxZh), 'plugin://swarm--swarm_board-1234/');
 });
 
+test('v3.0 2.43.1 新增词典与动态规则：语言/记忆/桌面操控/表格与相对时间', () => {
+  const ctx = makeCtx();
+  assert.equal(rules.translateSingleText('Language', ctx), '语言');
+  assert.equal(rules.translateSingleText('Reply Language', ctx), '回复语言');
+  assert.equal(rules.translateSingleText('Manage Memories', ctx), '管理记忆');
+  assert.equal(rules.translateSingleText('Connect to WSL', ctx), '连接到 WSL');
+  assert.equal(rules.translateSingleText('Expanded table', ctx), '展开的表格');
+  assert.equal(rules.translateSingleText('No agents running', ctx), '暂无智能体运行');
+  assert.equal(rules.translateSingleText('3 agents running', ctx), '3 个智能体正在运行');
+  assert.equal(rules.translateSingleText('Stop 2 desktop agents', ctx), '停止 2 个桌面智能体');
+  assert.equal(rules.translateSingleText('5 memories', ctx), '5 条记忆');
+  assert.equal(rules.translateSingleText('Updated 12 mins ago', ctx), '12 分钟前更新');
+});
+
 test('dist/chameleon-overlay.js 编译产物存在且可在沙箱上下文无报错解析', () => {
   const overlayPath = path.join(ROOT, 'dist', 'chameleon-overlay.js');
   assert.ok(fs.existsSync(overlayPath), 'dist/chameleon-overlay.js 应当已编译生成');

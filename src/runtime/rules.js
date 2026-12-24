@@ -194,6 +194,16 @@ const DYNAMIC_RULES = [
   [/^Connected to (.+)$/, (_, target) => `已连接到 ${target}`],
   [/^Connecting to (.+?)[….]*$/, (_, target) => `正在连接到 ${target}…`],
 
+  // --- 2.43.1 托盘、记忆、桌面操控与表格/时间动态规则 ---
+  [/^(\d+) agents? running$/i, (_, n) => `${n} 个智能体正在运行`],
+  [/^No agents? running$/i, () => '暂无智能体运行'],
+  [/^Stop (\d+) desktop agents?$/i, (_, n) => `停止 ${n} 个桌面智能体`],
+  [/^(\d+) memor(?:y|ies)$/i, (_, n) => `${n} 条记忆`],
+  [/^Updated (\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)\s+ago$/i, (_, n, u) => `${formatDurationCn(n + u)}前更新`],
+  [/^(\d+)\s*(secs?|mins?|hrs?|days?)\s+ago$/i, (_, n, u) => `${formatDurationCn(n + u)}前`],
+  [/^(\d+) queued messages?$/i, (_, n) => `${n} 条排队消息`],
+  [/^Send Message\s+(.+)$/, (_, key) => `发送消息 ${key}`],
+
   // --- Cookies / 扩展 / 设置动态标题 / 首页问候 ---
   [/^Deleted cookies for (.+)$/, (_, domain) => `已清除 ${domain} 的 Cookie`],
   [/^Delete cookies for (.+)$/, (_, domain) => `清除 ${domain} 的 Cookie`],
@@ -248,16 +258,33 @@ function isImmuneElement(el) {
   return false;
 }
 
-// 判断给定节点或其祖先是否位于不可翻译的内容/编辑区
-function shouldSkipNode(node) {
+// 判断给定节点或其祖先是否位于不可翻译的内容/编辑区（支持单轮扫描 skipCache 记忆化避免 O(D^2) 重复爬树）
+function shouldSkipNode(node, skipCache = null) {
   if (!node) return true;
+  if (skipCache) {
+    const cached = skipCache.get(node);
+    if (cached !== undefined) return cached;
+  }
+  const chain = [];
+  let skip = false;
   let cur = node.nodeType === 1 ? node : node.parentElement;
   let depth = 0;
   while (cur && depth < 32) {
-    if (isImmuneElement(cur)) return true;
+    if (skipCache) {
+      const ancCached = skipCache.get(cur);
+      if (ancCached !== undefined) {
+        skip = ancCached;
+        break;
+      }
+      chain.push(cur);
+    }
+    if (isImmuneElement(cur)) {
+      skip = true;
+      break;
+    }
     const cls = typeof cur.className === 'string' ? cur.className : '';
     const id = typeof cur.id === 'string' ? cur.id : '';
-    // 对话流用户消息内容/Markdown模型输出正文必须免疫（但允许外层按钮/状态/工具卡片标题汉化，因此只免疫真正装用户/AI正文的 markdown/prose/user-input 容器）
+    // 对话流用户消息内容/Markdown模型输出正文必须免疫（但允许外层按钮/状态/工具卡片标题汉化）
     if (
       cls.includes('user-input-step') ||
       cls.includes('prose ') ||
@@ -267,7 +294,8 @@ function shouldSkipNode(node) {
       cls.includes('view-lines') ||
       id === 'chameleon-toggle-root'
     ) {
-      return true;
+      skip = true;
+      break;
     }
     // 跳过跨 ShadowRoot 边界时继续检查 host
     const next = cur.parentElement;
@@ -278,7 +306,11 @@ function shouldSkipNode(node) {
     }
     depth++;
   }
-  return false;
+  if (skipCache) {
+    for (let i = 0; i < chain.length; i++) skipCache.set(chain[i], skip);
+    skipCache.set(node, skip);
+  }
+  return skip;
 }
 
 // 仅在导航/侧边栏菜单按钮上下文中把独立 "Running" 译为 "后台运行项"，防止误翻普通运行状态文本
