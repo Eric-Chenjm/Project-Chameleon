@@ -21,8 +21,12 @@
   window.__chameleonFingerprint = FINGERPRINT;
 
   const dictionary = /* __CHAMELEON_DICTIONARY__ */ {};
+  const dynamicTemplates = /* __CHAMELEON_TEMPLATES__ */ [];
 
   /* __CHAMELEON_RULES__ */
+
+  // 预编译无回溯动态锚点模板双桶加速索引
+  const templateIndex = typeof buildTemplateIndex === 'function' ? buildTemplateIndex(dynamicTemplates) : null;
 
   // 预编译 O(1) 小写哈希词典
   const lowerDictionary = new Map();
@@ -77,6 +81,7 @@
   let currentLang = loadPref(PREF_LANG_KEY) === 'en' ? 'en' : 'zh';
   let englishLabelsMode = loadPref(PREF_EN_LABELS_KEY) === '1';
   let originalDocLang = null;
+  let originalDocTitle = null;
 
   // WeakMap 原文双轨记忆（跨实例挂在 window 上，便于热切换或更新时无损还原）
   const originals = window.__chameleonOriginals || (window.__chameleonOriginals = {
@@ -85,13 +90,14 @@
   });
   let translatedNodes = new WeakSet();
 
-  const SAFE_ATTRS = ['aria-label', 'placeholder', 'title', 'data-tooltip', 'alt'];
+  const SAFE_ATTRS = ['aria-label', 'aria-description', 'aria-placeholder', 'placeholder', 'title', 'data-tooltip', 'alt'];
 
   function makeCtx() {
     return {
       dictionary,
       lowerDictionary,
       customDictionary,
+      templateIndex,
       englishLabelsMode,
       stringCache,
       cacheSet,
@@ -169,39 +175,62 @@
       // 即使输入控件本身正文免疫，仍安全翻译 placeholder/aria-label/title 等提示属性（绝不碰 value）
       if (el && el.nodeType === 1 && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
         for (const attr of SAFE_ATTRS) {
-          const val = el.getAttribute(attr);
-          if (val) {
-            const next = translateSingleText(val, ctx, node);
-            if (next !== val) writeAttr(el, attr, next);
-          }
+          try {
+            const val = el.getAttribute(attr);
+            if (val) {
+              const next = translateSingleText(val, ctx, el);
+              if (next !== val) writeAttr(el, attr, next);
+            }
+          } catch (_) {}
         }
       }
       return;
     }
     for (const attr of SAFE_ATTRS) {
-      const val = el.getAttribute(attr);
-      if (val) {
-        const next = translateSingleText(val, ctx);
-        if (next !== val) writeAttr(el, attr, next);
-      }
+      try {
+        const val = el.getAttribute(attr);
+        if (val) {
+          const next = translateSingleText(val, ctx, el);
+          if (next !== val) writeAttr(el, attr, next);
+        }
+      } catch (_) {}
     }
+  }
+
+  function translateDocumentTitle() {
+    try {
+      if (!document.title) return;
+      if (currentLang === 'en') {
+        if (originalDocTitle !== null && document.title !== originalDocTitle) {
+          document.title = originalDocTitle;
+        }
+        return;
+      }
+      const next = translateSingleText(document.title, makeCtx());
+      if (next !== document.title) {
+        if (originalDocTitle === null) originalDocTitle = document.title;
+        document.title = next;
+      }
+    } catch (_) {}
   }
 
   function processSubtree(root, skipCache = null) {
     if (!root || currentLang !== 'zh') return;
     const cache = skipCache || new WeakMap();
     if (root.nodeType === 3) {
-      if (translatedNodes.has(root) || shouldSkipNode(root, cache)) return;
-      const val = root.nodeValue;
-      if (!val || !/[a-zA-Z]/.test(val)) {
-        if (val && val.trim()) translatedNodes.add(root);
-        return;
-      }
-      const next = translateSingleText(val, makeCtx(), root);
-      if (next !== val) {
-        writeLeafText(root, next);
-        translatedNodes.add(root);
-      }
+      try {
+        if (translatedNodes.has(root) || shouldSkipNode(root, cache)) return;
+        const val = root.nodeValue;
+        if (!val || !/[a-zA-Z]/.test(val)) {
+          if (val && val.trim()) translatedNodes.add(root);
+          return;
+        }
+        const next = translateSingleText(val, makeCtx(), root);
+        if (next !== val) {
+          writeLeafText(root, next);
+          translatedNodes.add(root);
+        }
+      } catch (_) {}
       return;
     }
 
@@ -212,11 +241,22 @@
     }
 
     const ctx = makeCtx();
+    let walker;
     try {
       if (root.nodeType === 1) translateAttributes(root, ctx);
-      const walker = document.createTreeWalker(root, 1 | 4 /* SHOW_ELEMENT | SHOW_TEXT */);
-      let node;
-      while ((node = walker.nextNode())) {
+      walker = document.createTreeWalker(root, 1 | 4 /* SHOW_ELEMENT | SHOW_TEXT */);
+    } catch (_) {
+      return;
+    }
+    let node;
+    while (true) {
+      try {
+        node = walker.nextNode();
+      } catch (_) {
+        break;
+      }
+      if (!node) break;
+      try {
         if (node.nodeType === 1) {
           if (node.id === 'chameleon-toggle-root') continue;
           if (shouldSkipNode(node, cache)) {
@@ -242,8 +282,10 @@
             translatedNodes.add(node);
           }
         }
+      } catch (_) {
+        // 单节点异常绝不能中断整棵 DOM 树的后续遍历
       }
-    } catch (_) {}
+    }
   }
 
   // ===== 微任务聚合与 DOM 树祖先包含剪枝调度器 =====
@@ -303,6 +345,7 @@
     if (currentLang === 'en') {
       restoreSubtree(document.body || document.documentElement);
       if (originalDocLang !== null) document.documentElement.lang = originalDocLang;
+      translateDocumentTitle();
       return;
     }
 
@@ -315,6 +358,7 @@
       translatedNodes = new WeakSet();
       stringCache.clear();
     }
+    translateDocumentTitle();
     if (document.body) {
       processSubtree(document.body);
     }
@@ -377,7 +421,8 @@
     };
 
     const header = document.createElement('div');
-    header.textContent = `🦎 Chameleon · ${Object.keys(dictionary).length} 词条`;
+    const tplCount = templateIndex ? templateIndex.count : 0;
+    header.textContent = `🦎 Chameleon · ${Object.keys(dictionary).length} 词条 + ${tplCount} 模板`;
     header.style.cssText = 'padding:4px 10px 6px;color:#9ca3af;font-size:11px;border-bottom:1px solid rgba(255,255,255,0.1);margin-bottom:4px;';
     menuEl.appendChild(header);
 
@@ -525,7 +570,7 @@
           translatedNodes.delete(m.target);
           scheduleNode(m.target);
         } else if (m.type === 'attributes') {
-          if (m.target && !shouldSkipNode(m.target)) {
+          if (m.target && (!shouldSkipNode(m.target) || m.target.tagName === 'INPUT' || m.target.tagName === 'TEXTAREA')) {
             translateAttributes(m.target, makeCtx());
           }
         } else if (m.type === 'childList' && m.addedNodes && m.addedNodes.length) {
@@ -545,17 +590,27 @@
     });
 
     // 多阶梯兜底扫描，捕获 Ctrl+R 或异步延迟加载的 React 分片
-    for (const delay of [50, 200, 600, 1500, 3000]) {
+    for (const delay of [50, 200, 600, 1500, 3000, 5000]) {
       sweepTimers.push(setTimeout(() => {
         if (!cancelled && currentLang === 'zh' && document.body) {
           mountToggleBall();
+          translateDocumentTitle();
           processSubtree(document.body);
         }
       }, delay));
     }
 
+    const onWindowFocusRescan = () => {
+      if (!cancelled && currentLang === 'zh' && document.body) {
+        translateDocumentTitle();
+        scheduleNode(document.body);
+      }
+    };
+
     window.addEventListener('storage', onStorageSync);
     window.addEventListener('click', onDocClickClose);
+    window.addEventListener('focus', onWindowFocusRescan);
+    window.__chameleonOnFocusRescan = onWindowFocusRescan;
   }
 
   window.__chameleonSetLang = (lang) => applyLanguageMode(lang);
@@ -567,6 +622,10 @@
     window.removeEventListener('DOMContentLoaded', start);
     window.removeEventListener('storage', onStorageSync);
     window.removeEventListener('click', onDocClickClose);
+    if (window.__chameleonOnFocusRescan) {
+      window.removeEventListener('focus', window.__chameleonOnFocusRescan);
+      delete window.__chameleonOnFocusRescan;
+    }
     closeContextMenu();
     if (toggleEl && toggleEl.parentNode) toggleEl.parentNode.removeChild(toggleEl);
     toggleEl = null;

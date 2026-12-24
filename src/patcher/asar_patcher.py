@@ -128,7 +128,7 @@ def build_preload_wrapper(overlay_js):
 
 
 def build_menu_wrapper(native_map):
-    """零脆弱接管 Electron Menu.buildFromTemplate 与 Menu.setApplicationMenu，适配 2.43.1 setupApplicationMenu 动态插项。"""
+    """零脆弱接管 Electron Menu.buildFromTemplate、Menu.setApplicationMenu 与 MenuItem，适配 2.43.1。"""
     map_json = json.dumps(native_map, ensure_ascii=False)
     return f"""(function() {{
   if (globalThis.__chameleonMenuPatched) return;
@@ -139,6 +139,15 @@ def build_menu_wrapper(native_map):
     const dict = {map_json};
     const lowerDict = new Map();
     for (const [k, v] of Object.entries(dict)) lowerDict.set(k.toLowerCase(), v);
+    const ROLE_LABELS = {{
+      filemenu: '文件', editmenu: '编辑', viewmenu: '视图', windowmenu: '窗口',
+      undo: '撤销', redo: '重做', cut: '剪切', copy: '复制', paste: '粘贴',
+      pasteandmatchstyle: '粘贴并匹配样式', delete: '删除', selectall: '全选',
+      reload: '重新加载', forcereload: '强制重新加载', toggledevtools: '切换开发者工具',
+      resetzoom: '实际大小', zoomin: '放大', zoomout: '缩小',
+      togglefullscreen: '切换全屏', minimize: '最小化', close: '关闭', quit: '退出',
+      hide: '隐藏', hideothers: '隐藏其他', unhide: '显示全部', about: '关于',
+    }};
     const trLabel = (lbl) => {{
       if (typeof lbl !== 'string' || !lbl) return lbl;
       if (dict[lbl]) return dict[lbl];
@@ -149,6 +158,8 @@ def build_menu_wrapper(native_map):
       if (/^No agents? running$/i.test(noAmp)) return '暂无智能体运行';
       const mAgent = noAmp.match(/^(\\d+)\\s+agents?\\s+running$/i);
       if (mAgent) return `${{mAgent[1]}} 个智能体正在运行`;
+      const mStop = noAmp.match(/^Stop (\\d+) desktop agents?$/i);
+      if (mStop) return `停止 ${{mStop[1]}} 个桌面智能体`;
       return lbl;
     }};
     const trTemplate = (items) => {{
@@ -156,8 +167,13 @@ def build_menu_wrapper(native_map):
       return items.map((item) => {{
         if (!item || typeof item !== 'object') return item;
         const copy = Object.assign({{}}, item);
-        if (copy.id !== 'check-for-updates' && typeof copy.label === 'string') {{
-          copy.label = trLabel(copy.label);
+        if (copy.id !== 'check-for-updates') {{
+          if (typeof copy.label === 'string') {{
+            copy.label = trLabel(copy.label);
+          }} else if (process.platform !== 'darwin' && typeof copy.role === 'string') {{
+            const rl = ROLE_LABELS[copy.role.toLowerCase()];
+            if (rl) copy.label = rl;
+          }}
         }}
         if (Array.isArray(copy.submenu)) copy.submenu = trTemplate(copy.submenu);
         return copy;
@@ -190,6 +206,41 @@ def build_menu_wrapper(native_map):
         try {{ trLiveMenu(menu); }} catch (_) {{}}
         return origSetApp(menu);
       }};
+    }}
+    // 拦截 new MenuItem(opts)，确保 Windows 下新插项在创建底层 C++ MenuModel 前即为中文
+    if (typeof electron.MenuItem === 'function' && !electron.MenuItem.__chmWrapped) {{
+      const OrigMenuItem = electron.MenuItem;
+      const WrappedMenuItem = function(options) {{
+        if (options && typeof options === 'object' && options.id !== 'check-for-updates') {{
+          const copy = Object.assign({{}}, options);
+          let origLbl = null;
+          if (typeof copy.label === 'string' && copy.label) {{
+            origLbl = copy.label;
+            copy.label = trLabel(copy.label);
+          }} else if (process.platform !== 'darwin' && typeof copy.role === 'string') {{
+            const rl = ROLE_LABELS[copy.role.toLowerCase()];
+            if (rl) copy.label = rl;
+          }}
+          if (Array.isArray(copy.submenu)) copy.submenu = trTemplate(copy.submenu);
+          const inst = new OrigMenuItem(copy);
+          if (origLbl) {{
+            try {{ inst.__chmOrigLabel = origLbl; }} catch (_) {{}}
+          }}
+          return inst;
+        }}
+        return new OrigMenuItem(options);
+      }};
+      WrappedMenuItem.prototype = OrigMenuItem.prototype;
+      Object.setPrototypeOf(WrappedMenuItem, OrigMenuItem);
+      WrappedMenuItem.__chmWrapped = true;
+      try {{
+        Object.defineProperty(electron, 'MenuItem', {{
+          value: WrappedMenuItem,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        }});
+      }} catch (_) {{}}
     }}
   }} catch (_e) {{}}
 }})();"""
@@ -224,6 +275,79 @@ def patch_menu_lookup_compat(menu_path):
         with open(menu_path, "w", encoding="utf-8") as f:
             f.write(text)
     return changed
+
+
+def build_native_ui_wrapper(native_map=None):
+    """全局拦截原生 dialog.showMessageBox(Sync) 与 Notification，不改按钮索引顺序且完整保留原接口。"""
+    map_json = json.dumps(native_map or {}, ensure_ascii=False)
+    return f"""(function() {{
+  if (globalThis.__chameleonNativeUiPatched) return;
+  globalThis.__chameleonNativeUiPatched = true;
+  try {{
+    const electron = require('electron');
+    if (!electron) return;
+    const dict = {map_json};
+    const lowerDict = new Map();
+    for (const [k, v] of Object.entries(dict)) lowerDict.set(k.toLowerCase(), v);
+    const trText = (s) => {{
+      if (typeof s !== 'string' || !s) return s;
+      if (dict[s]) return dict[s];
+      const hit = lowerDict.get(s.toLowerCase());
+      if (hit) return hit;
+      let m;
+      if ((m = s.match(/^(.+?) wants to connect to a (.+)$/))) return `${{m[1]}} 请求连接到${{m[2]}}`;
+      if ((m = s.match(/^No agents? running$/i))) return '暂无智能体运行';
+      if ((m = s.match(/^(\\d+)\\s+agents?\\s+running$/i))) return `${{m[1]}} 个智能体正在运行`;
+      return s;
+    }};
+    const trBoxOpts = (opts) => {{
+      if (!opts || typeof opts !== 'object') return opts;
+      const copy = Object.assign({{}}, opts);
+      if (typeof copy.title === 'string') copy.title = trText(copy.title);
+      if (typeof copy.message === 'string') copy.message = trText(copy.message);
+      if (typeof copy.detail === 'string') copy.detail = trText(copy.detail);
+      if (Array.isArray(copy.buttons)) copy.buttons = copy.buttons.map((b) => typeof b === 'string' ? trText(b) : b);
+      return copy;
+    }};
+    if (electron.dialog) {{
+      for (const fnName of ['showMessageBox', 'showMessageBoxSync']) {{
+        const orig = electron.dialog[fnName];
+        if (typeof orig !== 'function') continue;
+        electron.dialog[fnName] = function(arg1, arg2) {{
+          try {{
+            if (arg2 !== undefined) return orig.call(this, arg1, trBoxOpts(arg2));
+            return orig.call(this, trBoxOpts(arg1));
+          }} catch (_) {{
+            return arg2 !== undefined ? orig.call(this, arg1, arg2) : orig.call(this, arg1);
+          }}
+        }};
+      }}
+    }}
+    if (typeof electron.Notification === 'function' && !electron.Notification.__chmWrapped) {{
+      const OrigNotif = electron.Notification;
+      const WrappedNotif = function(opts) {{
+        if (opts && typeof opts === 'object') {{
+          const copy = Object.assign({{}}, opts);
+          if (typeof copy.title === 'string') copy.title = trText(copy.title);
+          if (typeof copy.body === 'string') copy.body = trText(copy.body);
+          return new OrigNotif(copy);
+        }}
+        return new OrigNotif(opts);
+      }};
+      WrappedNotif.prototype = OrigNotif.prototype;
+      Object.setPrototypeOf(WrappedNotif, OrigNotif);
+      WrappedNotif.__chmWrapped = true;
+      try {{
+        Object.defineProperty(electron, 'Notification', {{
+          value: WrappedNotif,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        }});
+      }} catch (_) {{}}
+    }}
+  }} catch (_e) {{}}
+}})();"""
 
 
 def build_subframe_wrapper():
@@ -443,7 +567,8 @@ def apply_incremental_patch(overlay_js, native_map, resources_dir=None, dry_run=
         patch_menu_lookup_compat(menu_path)
         inject_marker_block(menu_path, MENU_MARKER_START, MENU_MARKER_END, build_menu_wrapper(native_map))
         inject_marker_block(os.path.join(extract_dir, "dist", "tray.js"), TRAY_MARKER_START, TRAY_MARKER_END, build_tray_wrapper(native_map))
-        inject_marker_block(os.path.join(extract_dir, "dist", "main.js"), SUBFRAME_MARKER_START, SUBFRAME_MARKER_END, build_subframe_wrapper())
+        main_payload = build_native_ui_wrapper(native_map) + "\n\n" + build_subframe_wrapper()
+        inject_marker_block(os.path.join(extract_dir, "dist", "main.js"), SUBFRAME_MARKER_START, SUBFRAME_MARKER_END, main_payload)
 
         log("4/4 正在轻量级封包 app.asar (精确隔离 icon.ico 与 chrome-devtools-mcp) ...")
         tmp_asar = asar_path + ".v3tmp"

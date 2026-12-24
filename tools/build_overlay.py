@@ -15,6 +15,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DICT_DIR = os.path.join(ROOT, "src", "dict")
+TEMPLATES_PATH = os.path.join(ROOT, "src", "dynamic-templates.json")
 RULES_PATH = os.path.join(ROOT, "src", "runtime", "rules.js")
 ENGINE_PATH = os.path.join(ROOT, "src", "runtime", "engine.js")
 DIST_DIR = os.path.join(ROOT, "dist")
@@ -55,28 +56,44 @@ def strip_cjs_exports(js_text):
     ).strip()
 
 
+def load_dynamic_templates():
+    if not os.path.exists(TEMPLATES_PATH):
+        return []
+    data = json.load(open(TEMPLATES_PATH, "r", encoding="utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("src/dynamic-templates.json 必须是 JSON 数组")
+    return data
+
+
 def build_bundle_source():
     dictionary, duplicates = load_merged_dictionary()
+    templates = load_dynamic_templates()
     rules_src = strip_cjs_exports(open(RULES_PATH, "r", encoding="utf-8").read())
     engine_tpl = open(ENGINE_PATH, "r", encoding="utf-8").read()
 
-    for placeholder in ("/* __CHAMELEON_DICTIONARY__ */ {}", "/* __CHAMELEON_RULES__ */", "/* __CHAMELEON_FINGERPRINT__ */"):
+    for placeholder in (
+        "/* __CHAMELEON_DICTIONARY__ */ {}",
+        "/* __CHAMELEON_TEMPLATES__ */ []",
+        "/* __CHAMELEON_RULES__ */",
+        "/* __CHAMELEON_FINGERPRINT__ */",
+    ):
         if placeholder not in engine_tpl:
             raise RuntimeError(f"engine.js 缺少必需占位符: {placeholder}")
 
     dict_json = json.dumps(dictionary, ensure_ascii=False, separators=(",", ":"))
-    # 基于规则与词典内容确定性计算构建指纹
-    digest = hashlib.sha256((dict_json + "\n" + rules_src).encode("utf-8")).hexdigest()[:12]
+    tpl_json = json.dumps(templates, ensure_ascii=False, separators=(",", ":"))
+    # 基于词典、动态模板与规则内容确定性计算构建指纹
+    digest = hashlib.sha256((dict_json + "\n" + tpl_json + "\n" + rules_src).encode("utf-8")).hexdigest()[:12]
     fingerprint = f"chm-v3-{digest}"
 
-    # 使用 lambda 避免 replace 误解析内容中的转义序列
     out_js = (
         engine_tpl
         .replace("/* __CHAMELEON_FINGERPRINT__ */", fingerprint)
         .replace("/* __CHAMELEON_DICTIONARY__ */ {}", dict_json, 1)
+        .replace("/* __CHAMELEON_TEMPLATES__ */ []", tpl_json, 1)
         .replace("/* __CHAMELEON_RULES__ */", rules_src, 1)
     )
-    return out_js, fingerprint, len(dictionary), duplicates
+    return out_js, fingerprint, len(dictionary), len(templates), duplicates
 
 
 def verify_js_syntax(js_path):
@@ -91,7 +108,7 @@ def main():
     parser.add_argument("--check", action="store_true", help="仅执行编译检查与语法验证，不覆盖产物")
     args = parser.parse_args()
 
-    out_js, fingerprint, count, duplicates = build_bundle_source()
+    out_js, fingerprint, count, tpl_count, duplicates = build_bundle_source()
     if duplicates:
         print(f"[!] 提示: 检测到 {len(duplicates)} 个跨模块同名键（已按字母后加载覆盖）:")
         for k, fn in duplicates[:10]:
@@ -107,7 +124,7 @@ def main():
             tmp_path = tf.name
         try:
             verify_js_syntax(tmp_path)
-            print(f"[PASS] Overlay 构建校验通过! 词条数: {count}, 体积: {len(out_js.encode('utf-8')):,} bytes, 指纹: {fingerprint}")
+            print(f"[PASS] Overlay 构建校验通过! 词条数: {count}, 模板数: {tpl_count}, 体积: {len(out_js.encode('utf-8')):,} bytes, 指纹: {fingerprint}")
         finally:
             os.remove(tmp_path)
         return 0
@@ -117,7 +134,7 @@ def main():
     verify_js_syntax(target)
     size = os.path.getsize(target)
     print(f"[OK] 成功构建 dist/chameleon-overlay.js")
-    print(f"     词条总数: {count} | 物理体积: {size:,} bytes ({size/1024:.1f} KB) | 指纹: {fingerprint}")
+    print(f"     词条总数: {count} | 动态模板: {tpl_count} | 物理体积: {size:,} bytes ({size/1024:.1f} KB) | 指纹: {fingerprint}")
     return 0
 
 

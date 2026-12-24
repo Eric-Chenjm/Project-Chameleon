@@ -16,6 +16,7 @@ from src.patcher.asar_patcher import (
     PRELOAD_MARKER_END,
     PRELOAD_MARKER_START,
     build_menu_wrapper,
+    build_native_ui_wrapper,
     build_preload_wrapper,
     build_subframe_wrapper,
     build_tray_wrapper,
@@ -55,6 +56,7 @@ class ChameleonV3PatcherTest(unittest.TestCase):
                 "preload.js": build_preload_wrapper("(() => { return 1; })();"),
                 "menu.js": build_menu_wrapper({"File": "文件", "Check for Updates": "检查更新"}),
                 "tray.js": build_tray_wrapper({"Review in Hub": "在 Hub 中审查"}),
+                "native_ui.js": build_native_ui_wrapper({"Check for Updates": "检查更新", "OK": "确定"}),
                 "main.js": build_subframe_wrapper(),
             }
             for name, code in wrappers.items():

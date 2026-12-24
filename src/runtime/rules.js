@@ -324,6 +324,129 @@ function translateContextAware(node, trimmed) {
   return null;
 }
 
+// 动态模板（无回溯字面量锚点结构）预编译与前缀/后缀双桶加速索引
+function buildTemplateIndex(rawTemplates) {
+  const byPrefix = new Map();
+  const bySuffix = new Map();
+  const fallback = [];
+  if (!Array.isArray(rawTemplates)) return { byPrefix, bySuffix, fallback, count: 0 };
+
+  let count = 0;
+  for (let i = 0; i < rawTemplates.length; i++) {
+    const entry = rawTemplates[i];
+    if (!Array.isArray(entry) || entry.length !== 3) continue;
+    const [lits, vars, zh] = entry;
+    if (!Array.isArray(lits) || !Array.isArray(vars) || typeof zh !== 'string') continue;
+    if (lits.length !== vars.length + 1) continue;
+    const first = lits[0] || '';
+    const last = lits[lits.length - 1] || '';
+    const rec = { lits, vars, zh, first, last };
+    count++;
+    if (first.length >= 2) {
+      const pk = first.slice(0, 2).toLowerCase();
+      let arr = byPrefix.get(pk);
+      if (!arr) { arr = []; byPrefix.set(pk, arr); }
+      arr.push(rec);
+    } else if (last.length >= 2) {
+      const sk = last.slice(-2).toLowerCase();
+      let arr = bySuffix.get(sk);
+      if (!arr) { arr = []; bySuffix.set(sk, arr); }
+      arr.push(rec);
+    } else {
+      fallback.push(rec);
+    }
+  }
+  return { byPrefix, bySuffix, fallback, count };
+}
+
+function matchAnchorTemplateList(trimmed, list) {
+  if (!list) return null;
+  for (let i = 0; i < list.length; i++) {
+    const { lits, vars, zh, first, last } = list[i];
+    if (first && !trimmed.startsWith(first)) continue;
+    if (last && !trimmed.endsWith(last)) continue;
+
+    let pos = first.length;
+    const endLimit = trimmed.length - last.length;
+    if (pos > endLimit) continue;
+
+    let ok = true;
+    const values = Object.create(null);
+    for (let j = 0; j < vars.length; j++) {
+      let captured;
+      if (j === vars.length - 1) {
+        captured = trimmed.slice(pos, endLimit);
+      } else {
+        const nextLit = lits[j + 1];
+        const found = trimmed.indexOf(nextLit, pos);
+        if (found === -1 || found + nextLit.length > endLimit) {
+          ok = false;
+          break;
+        }
+        captured = trimmed.slice(pos, found);
+        pos = found + nextLit.length;
+      }
+      if (!captured) {
+        ok = false;
+        break;
+      }
+      const varName = vars[j];
+      // 对时长类占位符安全执行中文时间格式转换
+      if (/DURATION|REMAINING|ETA/.test(varName) && /^(?:<\s*1\s*m|(?:\d+\s*(?:mo|d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)\b\s*)+)$/i.test(captured.trim())) {
+        captured = formatDurationCn(captured);
+      }
+      values[varName] = captured;
+    }
+    if (!ok) continue;
+    return zh.replace(/\$[A-Z0-9_]+\$/g, (tok) => (Object.prototype.hasOwnProperty.call(values, tok) ? values[tok] : tok));
+  }
+  return null;
+}
+
+function translateByAnchorTemplates(trimmed, templateIndex) {
+  if (!templateIndex || templateIndex.count === 0) return null;
+  if (trimmed.length >= 2) {
+    const pk = trimmed.slice(0, 2).toLowerCase();
+    const hitPre = matchAnchorTemplateList(trimmed, templateIndex.byPrefix.get(pk));
+    if (hitPre !== null) return hitPre;
+
+    const sk = trimmed.slice(-2).toLowerCase();
+    const hitSuf = matchAnchorTemplateList(trimmed, templateIndex.bySuffix.get(sk));
+    if (hitSuf !== null) return hitSuf;
+  }
+  if (templateIndex.fallback.length > 0) {
+    return matchAnchorTemplateList(trimmed, templateIndex.fallback);
+  }
+  return null;
+}
+
+// 尾标点容错分离查表（例如 "Settings:" -> "设置："、"Loading..." -> "正在加载…"）
+const TRAILING_PUNCT_MAP = [
+  ['...', '…'],
+  ['…', '…'],
+  [':', '：'],
+  ['.', '。'],
+  ['?', '？'],
+  ['!', '！'],
+];
+
+function translateWithPunctFallback(trimmed, dictionary, lowerDictionary) {
+  for (let i = 0; i < TRAILING_PUNCT_MAP.length; i++) {
+    const [enP, zhP] = TRAILING_PUNCT_MAP[i];
+    if (trimmed.endsWith(enP)) {
+      const core = trimmed.slice(0, trimmed.length - enP.length).trim();
+      if (core.length < 3) continue;
+      const hit = dictionary[core] || lowerDictionary.get(core.toLowerCase());
+      if (hit) {
+        // 避免重复追加同义尾标点
+        if (hit.endsWith(zhP) || (zhP === '…' && hit.endsWith('...'))) return hit;
+        return hit + zhP;
+      }
+    }
+  }
+  return undefined;
+}
+
 // 核心单文本翻译流水线
 function translateSingleText(text, ctx, sourceNode = null) {
   if (!text || typeof text !== 'string') return text;
@@ -331,7 +454,7 @@ function translateSingleText(text, ctx, sourceNode = null) {
   if (!/[a-zA-Z]/.test(text)) return text;
 
   const trimmed = text.trim();
-  if (!trimmed || trimmed.length > 600) return text;
+  if (!trimmed || trimmed.length > 1500) return text;
   // 跳过明显是文件路径、URL、纯命令、或含换行代码块的内容
   if (/^(?:https?:|plugin:\/\/|agy-|file:\/\/|\/|\\|[A-Za-z]:\\)/.test(trimmed)) return text;
 
@@ -339,6 +462,7 @@ function translateSingleText(text, ctx, sourceNode = null) {
     dictionary,
     lowerDictionary,
     customDictionary,
+    templateIndex,
     englishLabelsMode,
     stringCache,
     cacheSet,
@@ -377,12 +501,12 @@ function translateSingleText(text, ctx, sourceNode = null) {
     translated = lowerDictionary.get(lower);
   }
 
-  // 2) 权限/快捷键安全模板匹配
+  // 3) 权限/快捷键安全模板匹配
   if (translated === undefined) {
     translated = translatePermissionTemplate(trimmed) || translateShortcutTemplate(trimmed) || undefined;
   }
 
-  // 3) 带快捷键后缀分离匹配，如 "Close Tab (Ctrl+W)" / "Copy..."
+  // 4) 带快捷键后缀分离匹配，如 "Close Tab (Ctrl+W)" / "Copy..."
   if (translated === undefined) {
     const suffixMatch = trimmed.match(/^(.+?)\s*(\((?:Ctrl|Cmd|Alt|Shift|Meta|⌘|⌥|⇧|⌃)[^)]+\))$/i);
     if (suffixMatch) {
@@ -394,7 +518,12 @@ function translateSingleText(text, ctx, sourceNode = null) {
     }
   }
 
-  // 4) 动态正则规则流水线
+  // 5) 尾标点容错剥离匹配（如 "Loading..."、"Language:"、"Settings."）
+  if (translated === undefined) {
+    translated = translateWithPunctFallback(trimmed, dictionary, lowerDictionary);
+  }
+
+  // 6) 手写动态正则规则流水线
   if (translated === undefined) {
     for (let i = 0; i < DYNAMIC_RULES.length; i++) {
       const [re, replacer] = DYNAMIC_RULES[i];
@@ -402,6 +531,14 @@ function translateSingleText(text, ctx, sourceNode = null) {
         translated = trimmed.replace(re, replacer);
         break;
       }
+    }
+  }
+
+  // 7) 2.43.1 官方无回溯锚点动态模板加速匹配（线性 O(L)）
+  if (translated === undefined && templateIndex) {
+    const tplHit = translateByAnchorTemplates(trimmed, templateIndex);
+    if (tplHit !== null) {
+      translated = tplHit;
     }
   }
 
@@ -416,6 +553,8 @@ if (typeof module !== 'undefined' && module.exports) {
     ENGLISH_LABEL_PRESET,
     translatePermissionTemplate,
     translateShortcutTemplate,
+    buildTemplateIndex,
+    translateByAnchorTemplates,
     DYNAMIC_RULES,
     isImmuneElement,
     shouldSkipNode,

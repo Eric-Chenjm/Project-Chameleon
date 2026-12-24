@@ -19,8 +19,14 @@ function loadMergedDict() {
   return merged;
 }
 
+function loadTemplates() {
+  const tplPath = path.join(ROOT, 'src', 'dynamic-templates.json');
+  return fs.existsSync(tplPath) ? JSON.parse(fs.readFileSync(tplPath, 'utf8')) : [];
+}
+
 function makeCtx(overrides = {}) {
   const dictionary = loadMergedDict();
+  const templateIndex = rules.buildTemplateIndex(loadTemplates());
   const lowerDictionary = new Map();
   for (const [k, v] of Object.entries(dictionary)) {
     const lk = k.toLowerCase();
@@ -31,6 +37,7 @@ function makeCtx(overrides = {}) {
     dictionary,
     lowerDictionary,
     customDictionary: new Map(),
+    templateIndex,
     englishLabelsMode: false,
     stringCache,
     cacheSet: (k, v) => stringCache.set(k, v),
@@ -104,4 +111,77 @@ test('dist/chameleon-overlay.js 编译产物存在且可在沙箱上下文无报
   assert.ok(fs.existsSync(overlayPath), 'dist/chameleon-overlay.js 应当已编译生成');
   const code = fs.readFileSync(overlayPath, 'utf8');
   assert.doesNotThrow(() => new vm.Script(code, { filename: 'chameleon-overlay.js' }));
+});
+
+test('v3.0 2.43.1 全量补齐静态词条、尾标点分离与动态锚点模板验证', () => {
+  const ctx = makeCtx();
+  assert.equal(rules.translateSingleText('5-hour usage limit reached', ctx), '已达到 5 小时用量限额');
+  assert.equal(rules.translateSingleText('Add Environment Variable', ctx), '添加环境变量');
+  assert.equal(rules.translateSingleText("AI Credits are used when you've exceeded your model quota.", ctx), '当您超出模型配额时，系统会使用 AI 点数。');
+  assert.equal(rules.translateSingleText('Language:', ctx), '语言：');
+  assert.equal(rules.translateSingleText('Settings.', ctx), '系统设置。');
+  // 动态锚点模板（含 $& 特殊字符防篡改与时长格式化）
+  assert.equal(
+    rules.translateSingleText('"a$&b.pdf" exceeds the 50 MB file size limit', ctx),
+    '“a$&b.pdf”超过 50 MB 的文件大小上限'
+  );
+  assert.equal(
+    rules.translateSingleText('You have hit your weekly limit, it refreshes in 3d 4h. If on a supported paid plan, you can use AI credits in the interim or upgrade to a higher tier.', ctx),
+    '您已达到每周限额，该限额将在 3 天 4 小时后刷新。如果您使用的是受支持的付费方案，在此期间可以使用 AI 点数，或升级到更高级别的方案。'
+  );
+  assert.equal(rules.translateSingleText('Project: my-app', ctx), '项目：my-app');
+  assert.equal(rules.translateSingleText('gemini-pro (latest)', ctx), 'gemini-pro（最新）');
+});
+
+test('v3.0 致命回归防护：遇带 placeholder 的 input/textarea 不得抛 ReferenceError 中断后续节点扫描', () => {
+  const overlayPath = path.join(ROOT, 'dist', 'chameleon-overlay.js');
+  const code = fs.readFileSync(overlayPath, 'utf8');
+
+  const inputAttrs = new Map([['placeholder', 'Search']]);
+  const textNodeAfter = { nodeType: 3, nodeValue: 'Settings', parentElement: null, isConnected: true };
+  const spanAfter = { nodeType: 1, tagName: 'SPAN', id: '', className: '', attributes: new Map(), getAttribute(k){ return this.attributes.get(k) ?? null; }, setAttribute(k,v){ this.attributes.set(k,v); }, parentElement: null, isConnected: true };
+  textNodeAfter.parentElement = spanAfter;
+  const inputEl = {
+    nodeType: 1, tagName: 'INPUT', id: '', className: '', value: 'Settings',
+    getAttribute(k) { return inputAttrs.get(k) ?? null; },
+    setAttribute(k, v) { inputAttrs.set(k, v); },
+    parentElement: null, isConnected: true,
+  };
+  const bodyEl = {
+    nodeType: 1, tagName: 'BODY', id: '', className: '', style: {},
+    getAttribute() { return null; }, setAttribute() {},
+    appendChild() {}, removeChild() {}, getBoundingClientRect: () => ({ right: 100, top: 100 }),
+  };
+  inputEl.parentElement = bodyEl;
+  spanAfter.parentElement = bodyEl;
+  const walkList = [inputEl, spanAfter, textNodeAfter];
+  let idx = 0;
+
+  const sandbox = {
+    window: {
+      innerWidth: 1200, innerHeight: 800,
+      addEventListener() {}, removeEventListener() {},
+      localStorage: { getItem: () => null, setItem: () => {} },
+    },
+    document: {
+      body: bodyEl,
+      documentElement: { lang: 'en' },
+      title: 'Settings',
+      getElementById: () => null,
+      createElement: () => ({ style: {}, dataset: {}, appendChild() {}, parentNode: null }),
+      createTreeWalker: () => ({ nextNode: () => (idx < walkList.length ? walkList[idx++] : null) }),
+    },
+    MutationObserver: class { observe() {} disconnect() {} },
+    queueMicrotask: (fn) => fn(),
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox, { filename: 'chameleon-overlay.js' });
+
+  // input.placeholder 必须被汉化、input.value 必须原样保护、且其后的 Settings 文本节点绝不能被中断遗漏！
+  assert.equal(inputAttrs.get('placeholder'), '搜索');
+  assert.equal(inputEl.value, 'Settings');
+  assert.equal(textNodeAfter.nodeValue, '系统设置');
+  assert.equal(sandbox.document.title, '系统设置');
 });
